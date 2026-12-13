@@ -1,12 +1,12 @@
 # OverSeer — Flaggers United
 ### Adaptive AI-Driven Cybersecurity Architecture
-**Version 1.0 · Classification: Confidential**
+**Version 1.0 · Built by Flaggers United**
 
 ---
 
 ## Overview
 
-OverSeer is an enterprise-grade, fully adaptive AI cybersecurity platform that detects,
+OverSeer is an adaptive, AI-driven intrusion detection prototype that detects,
 analyses, and automatically contains complex multi-stage threats in continuously evolving
 network environments. It combines deep learning anomaly detection, graph-based lateral
 movement analysis, concept drift adaptation, and real-time global threat intelligence.
@@ -73,6 +73,11 @@ export VIRUSTOTAL_API_KEY="your_key"
 export ABUSEIPDB_API_KEY="your_key"
 export OTX_API_KEY="your_key"
 export GREYNOISE_API_KEY="your_key"
+
+# Optional email alerts (Gmail app password)
+export SMTP_SENDER="you@example.com"
+export SMTP_RECEIVER="alerts@example.com"
+export SMTP_PASSWORD="your_app_password"
 ```
 
 ### 3. Configure Storage (optional for demo)
@@ -212,4 +217,4 @@ Streamlit Dashboard
 
 ---
 
-*OverSeer Flaggers United · Confidential · v1.0*
+*OverSeer · Flaggers United · v1.0*
