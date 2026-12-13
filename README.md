@@ -1,220 +1,155 @@
-# OverSeer — Flaggers United
-### Adaptive AI-Driven Cybersecurity Architecture
-**Version 1.0 · Built by Flaggers United**
+# OverSeer
 
----
+**Machine-learning intrusion detection for a home attack lab.** OverSeer sniffs traffic between an attacker VM and a vulnerable target, scores each flow with an ensemble model, explains the score, and answers with real `iptables` blocks.
 
-## Overview
+Built by Flaggers United.
 
-OverSeer is an adaptive, AI-driven intrusion detection prototype that detects,
-analyses, and automatically contains complex multi-stage threats in continuously evolving
-network environments. It combines deep learning anomaly detection, graph-based lateral
-movement analysis, concept drift adaptation, and real-time global threat intelligence.
+![CI](https://github.com/subadevanc/Overseer/actions/workflows/ci.yml/badge.svg)
 
----
-
-## Project Structure
+## How it works
 
 ```
-Overseer/
-├── overseer_engine.py               # Core AI detection engine — REST API server
-│                                    #   · Trains ensemble: Random Forest + Gradient Boost + Autoencoder
-│                                    #   · Exposes /predict, /predict_demo, /stats, /health endpoints
-│                                    #   · XAI: top-10 feature importance per prediction
-│                                    #   · SOAR: automated response actions on high-confidence threats
-│
-├── overseer_dashboard.html          # Real-time browser dashboard (zero dependencies)
-│                                    #   · Live threat feed, attack family breakdown, SOAR action log
-│                                    #   · Polls overseer_engine REST API every 2 s
-│
-├── parrot_bridge.py                 # Live traffic sensor for Parrot OS (attacker VM)
-│                                    #   · Scapy packet sniffer on enp0s3 (host-only network)
-│                                    #   · Detects: Port Scan, DoS/DDoS, Brute Force,
-│                                    #     Root Shell, IP Spoofing, DNS Tunneling
-│                                    #   · Real iptables blocking on detection (SOAR)
-│                                    #   · Forwards scored flows to overseer_engine via /predict
-│
-├── pcap_bridge.py                   # Live traffic sensor for Windows host
-│                                    #   · Scapy/WinPcap sniffer (hardcoded VirtualBox NIC GUID)
-│                                    #   · Mirrors Parrot → Metasploitable traffic
-│                                    #   · Forwards KDD99-compatible feature vectors to /predict
-│
-├── find_iface.py                    # Windows utility — lists all WinPcap interfaces
-│                                    #   · Run once to find the correct GUID for pcap_bridge.py
-│
-├── attack_scripts.sh                # Attack simulation suite (run on Parrot OS)
-│                                    #   · Scenarios: dos · scan · brute · sqli · shell · all
-│                                    #   · Tools: nmap, hping3, hydra, sqlmap, netcat, Metasploit
-│
-├── overseer_setup.sh                # One-shot environment setup script
-│                                    #   · Installs Python deps + attack tools via apt
-│                                    #   · Auto-detects host-only NIC, starts tcpdump capture
-│
-├── kdd99_10percent.csv              # KDD Cup 99 dataset (10 % subset, ~494 K records)
-│                                    #   · Training data for the ensemble models
-│                                    #   · Auto-generated synthetically if download fails
-│
-└── overseer_models.pkl              # Serialised trained models (auto-created by --train)
-                                     #   · Contains: RF, GB, Autoencoder, family classifier, scaler
+ Parrot OS (attacker)              Windows host                     Browser
+ ┌───────────────────────┐   POST  ┌──────────────────────────┐ GET  ┌────────────────────┐
+ │ parrot_bridge.py      │ ──────▶ │ overseer_engine.py       │ ◀─── │ overseer_dashboard │
+ │  Scapy sniffer        │ /predict│  Flask API on :5000      │/stats│  live alert feed   │
+ │  flow → 41 KDD99 feats│ /inject │  RF + GB + autoencoder   │      │  XAI + SOAR log    │
+ │  spoof + DNS-tunnel   │  _alert │  feature-importance XAI  │      └────────────────────┘
+ │  iptables SOAR blocks │ ◀────── │  OTX lookup, email alert │
+ └───────────────────────┘  score  └──────────────────────────┘
+            │ attacks (attack_scripts.sh)
+            ▼
+ Metasploitable (target)
 ```
 
----
+1. **Sensor** (`parrot_bridge.py` on Linux, `pcap_bridge.py` on Windows) groups packets into flows and turns each flow into the 41 KDD Cup 99 features.
+2. **Engine** (`overseer_engine.py`) scales the features and scores them with three models: Random Forest (45%), Gradient Boosting (35%) and an MLP autoencoder trained only on normal traffic (20%). A score above 0.5 is a threat, and a fourth model names the attack family.
+3. **Explain and respond:** every prediction carries its top 10 features and a list of response actions for that family (block IP, rate limit, reset session, isolate host).
+4. **Act:** `parrot_bridge.py` applies the blocking actions with `iptables` and removes its rules on exit. It also has rule-based detectors for IP spoofing and DNS tunnelling (Shannon entropy, label length, query rate).
+5. **Watch:** the dashboard polls the engine every second. Optional AlienVault OTX lookups enrich public source IPs, and optional Gmail alerts go out per attack family with a 30 second cooldown.
 
-## Quick Start
+## Detects
 
-### 1. Install Dependencies
+| Attack | How it's spotted | Tested with |
+| --- | --- | --- |
+| DoS / SYN flood | ML model (KDD99 `dos` family) | `hping3` |
+| Port scan | ML model plus a fast rule: 15 unique ports from one source | `nmap` |
+| Brute force | ML model (`r2l`) | `hydra` |
+| Root shell | ML model (`u2r`) | `netcat`, Metasploit |
+| IP spoofing | Rule: source outside the lab allow-list | `parrot_bridge.py --demo-spoof` |
+| DNS tunnelling | Rule: entropy, length and rate of DNS queries | `parrot_bridge.py --demo-dns` |
+
+## Run it
+
+### Engine and dashboard (any OS, no root)
+
 ```bash
+git clone https://github.com/subadevanc/Overseer.git
+cd Overseer
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+
+python overseer_engine.py --test     # score one demo DoS flow with the bundled model
+python overseer_engine.py --serve    # API on http://127.0.0.1:5000
 ```
 
-### 2. Set API Keys
+Open `overseer_dashboard.html` in a browser. Without sensors it still runs the built-in demo scenarios: `dos_syn`, `dos_udp`, `port_scan`, `brute_force`, `sql_injection`, `reverse_shell` and `normal`.
+
 ```bash
-export VIRUSTOTAL_API_KEY="your_key"
-export ABUSEIPDB_API_KEY="your_key"
-export OTX_API_KEY="your_key"
-export GREYNOISE_API_KEY="your_key"
-
-# Optional email alerts (Gmail app password)
-export SMTP_SENDER="you@example.com"
-export SMTP_RECEIVER="alerts@example.com"
-export SMTP_PASSWORD="your_app_password"
+curl -X POST localhost:5000/predict_demo -H 'Content-Type: application/json' -d '{"scenario":"port_scan"}'
 ```
 
-### 3. Configure Storage (optional for demo)
+### Full lab
+
+| VM | Role | Address (default) |
+| --- | --- | --- |
+| Windows host | Engine and dashboard | 192.168.56.1 |
+| Metasploitable | Target | 192.168.56.101 |
+| Parrot OS | Attacker and sensor | 192.168.56.102 |
+
+All three sit on a VirtualBox host-only network.
+
 ```bash
-export ES_HOST="localhost"
-export NEO4J_URI="bolt://localhost:7687"
-export POSTGRES_DSN="postgresql://user:pass@localhost:5432/overseer_db"
-export REDIS_HOST="localhost"
+# Windows host: listen on the lab network and require a token from sensors
+set OVERSEER_HOST=0.0.0.0
+set OVERSEER_API_TOKEN=<long random string>
+python overseer_engine.py --serve
+
+# Parrot OS
+./overseer_setup.sh                                  # installs Python deps and attack tools
+export OVERSEER_API_TOKEN=<same string>
+sudo -E python3 parrot_bridge.py                     # sensor + iptables response
+OVERSEER_TARGET=192.168.56.101 ./attack_scripts.sh all   # in a second terminal
 ```
 
-### 4. Run the Pipeline
+Only run the attack scripts against machines you own.
+
+### Settings
+
+| Variable | Default | Used by |
+| --- | --- | --- |
+| `OVERSEER_HOST` | `127.0.0.1` | Engine bind address. Use `0.0.0.0` for the lab. |
+| `OVERSEER_PORT` | `5000` | Engine port. |
+| `OVERSEER_API_TOKEN` | unset | When set, `/predict`, `/inject_alert` and `/report_threat` need it in the `X-Overseer-Token` header. Sensors send it from the same variable. |
+| `OVERSEER_IFACE`, `OVERSEER_TARGET`, `OVERSEER_ATTACKER`, `OVERSEER_ENGINE` | lab values above | Sensors. On Windows, `find_iface.py` lists interface names. |
+| `OTX_API_KEY` | unset | AlienVault OTX enrichment. Skipped when unset. |
+| `SMTP_SENDER`, `SMTP_RECEIVER`, `SMTP_PASSWORD` | unset | Gmail alert emails. Skipped when unset. |
+
+## API
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| GET | `/health` | | status and uptime |
+| GET | `/stats` | | counters, last 20 alerts, email log |
+| POST | `/predict` | `{"features": [41 numbers]}` | score, family, per-model scores, top features, actions |
+| POST | `/predict_demo` | `{"scenario": "dos_syn"}` | same, for a built-in scenario |
+| POST | `/inject_alert` | `{"attack_family", "threat_score", "src", "soar_actions", "detail"}` | adds a rule-based alert to the feed |
+| GET | `/otx/<ip>` | | OTX reputation for a public IPv4 address |
+
+## Security of the tool itself
+
+An IDS that anyone can feed is a liability, so the engine:
+
+- binds to localhost unless you choose otherwise, and warns when it listens on the network without a token;
+- checks the API token in constant time;
+- validates every input: exactly 41 finite numbers, known demo scenarios only, IP-address sources, capped string lengths and list sizes, and a 64 KB body limit;
+- escapes alert text in the dashboard and in alert emails, since family names and details can arrive from the network;
+- only sends OTX lookups for valid public IPv4 addresses;
+- calls `iptables` with argument lists, never a shell, and undoes its own rules on exit.
+
+## Tests
+
 ```bash
-# Simulate mode (no live capture, no root required)
-python main.py --simulate
-
-# Live capture (requires root / CAP_NET_RAW)
-sudo python main.py
-
-# Train model only, then exit
-python main.py --train-only --warmup 2000
-
-# Dry-run containment (log actions, no firewall changes)
-python main.py --simulate --dry-run
+pip install -r requirements-dev.txt
+python -m pytest -v
 ```
 
-### 5. Launch the Dashboard
-```bash
-streamlit run dashboard/app.py --server.port 8501
-# Open http://localhost:8501
-```
+13 tests train a small model from synthetic data, then cover predictions, every API endpoint, input validation, the token check, OTX filtering and email escaping. CI runs them on every push and checks that the bundled model loads.
 
-### 6. Run Tests
-```bash
-pytest tests/ -v
-# Expected: 30 passed
-```
+## Limits
 
----
+- **Dataset:** KDD Cup 99 is from 1999 and its traffic looks nothing like a modern network. `--train` downloads the real 10% subset when it can and otherwise generates a synthetic stand-in. The bundled `overseer_models.pkl` was trained on that synthetic data, so its near-perfect accuracy says little. Retrain on real data (or on CIC-IDS2017) for honest numbers.
+- **Features:** the sensors estimate the KDD99 content features (`hot`, `num_failed_logins`, and so on) from packet headers, which is approximate.
+- **Model files:** `joblib` files are pickles. Only load models you trained yourself, and retrain if your scikit-learn version differs.
+- **Scope:** a lab prototype, not a production IDS. Blocking acts on the sensor host only.
 
-## Architecture Pipeline
+## Files
 
-```
-Network Traffic
-      ↓
-Packet Capture          (scapy / synthetic fallback)
-      ↓
-Feature Extraction      (7 features per event window)
-      ↓
-Anomaly Detection       (Keras Autoencoder / IsolationForest)
-      ↓
-Drift Detection         (ADWIN → auto-retraining)
-      ↓
-Graph Attack Analysis   (NetworkX — degree/betweenness/PageRank)
-      ↓
-Threat Intelligence     (VirusTotal · AbuseIPDB · OTX · GreyNoise)
-      ↓
-Risk Scoring            (weighted: 40% ML + 20% Graph + 25% VT + 15% Abuse)
-      ↓
-Automated Containment   (block IP · isolate device · restrict routing)
-      ↓
-Storage                 (Elasticsearch · Neo4j · PostgreSQL · Redis)
-      ↓
-Streamlit Dashboard
-```
+| File | What it is |
+| --- | --- |
+| `overseer_engine.py` | Training, inference and the Flask API |
+| `overseer_dashboard.html` | Single-file dashboard |
+| `parrot_bridge.py` | Linux sensor with spoofing and DNS-tunnel rules and iptables response |
+| `pcap_bridge.py` | Windows sensor (Npcap) |
+| `find_iface.py` | Lists Windows capture interfaces |
+| `attack_scripts.sh` | Lab attack scenarios: `dos`, `scan`, `brute`, `sqli`, `shell`, `all` |
+| `overseer_setup.sh` | Parrot OS setup |
+| `overseer_models.pkl` | Bundled trained models |
+| `tests/` | pytest suite |
 
----
+## Roadmap
 
-## Risk Score Bands
-
-| Score Range | Threat Level | Auto-Actions |
-|-------------|-------------|--------------|
-| ≥ 0.85      | CRITICAL    | Block IP + Isolate Device + Restrict Routing |
-| 0.70 – 0.85 | HIGH        | Block IP |
-| 0.45 – 0.70 | MEDIUM      | Alert only |
-| 0.20 – 0.45 | LOW         | Log only |
-| < 0.20      | SAFE        | — |
-
----
-
-## Configuration Reference (`config/settings.py`)
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `reconstruction_error_threshold` | `0.35` | Autoencoder anomaly threshold |
-| `adwin_delta` | `0.002` | ADWIN sensitivity (lower = more sensitive) |
-| `retraining_cooldown_seconds` | `300` | Min seconds between retrains |
-| `auto_block_threshold` | `0.85` | Risk score to trigger IP block |
-| `auto_isolate_threshold` | `0.90` | Risk score to trigger device isolation |
-| `weight_ml_anomaly` | `0.40` | ML signal weight in risk score |
-| `weight_virustotal` | `0.25` | VirusTotal weight in risk score |
-| `dry_run` | `False` | Set True to simulate containment |
-
----
-
-## Feature Reference
-
-| Feature | Description |
-|---------|-------------|
-| `connection_count` | Outbound connections per window |
-| `packet_rate` | Packets per second |
-| `dns_requests` | DNS queries from host |
-| `process_spawn_rate` | New processes per minute |
-| `login_attempts` | Total auth attempts |
-| `failed_logins` | Failed auth count |
-| `unique_destinations` | Unique destination IPs |
-
----
-
-## Technology Stack
-
-| Component | Technology |
-|-----------|-----------|
-| Language | Python 3.11+ |
-| Packet Capture | Scapy |
-| Feature Processing | Pandas / NumPy |
-| ML — Anomaly Detection | TensorFlow/Keras Autoencoder |
-| ML — Fallback | Scikit-learn IsolationForest |
-| Graph Analysis | NetworkX |
-| Drift Detection | ADWIN (pure Python) |
-| Threat Intelligence | VirusTotal · AbuseIPDB · OTX · GreyNoise |
-| Log Storage | Elasticsearch |
-| Graph Storage | Neo4j |
-| Feature Storage | PostgreSQL |
-| IoC Cache | Redis |
-| Dashboard | Streamlit + Plotly |
-| Containment | Python + iptables/nftables |
-
----
-
-## Planned Enhancements (v2.0)
-
-- Graph Neural Networks (GNNs) for richer attack path modelling
-- Apache Kafka + Flink for large-scale streaming analytics
-- Reinforcement learning for automated attack prediction
-- SOAR platform integration (Splunk SOAR, Palo Alto XSOAR)
-- Federated learning for multi-tenant threat intelligence sharing
-
----
-
-*OverSeer · Flaggers United · v1.0*
+- Train and report results on CIC-IDS2017 with a proper held-out test set
+- Flow features from Zeek instead of hand-built approximations
+- Concept-drift detection and scheduled retraining
+- Attack-path graphs for lateral movement

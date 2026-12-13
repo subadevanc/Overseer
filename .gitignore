@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+kdd.gz
+# The dataset is downloaded (or generated) by --train
+kdd99_10percent.csv

@@ -7,20 +7,22 @@ Sniffs Parrot → Metasploitable traffic and auto-calls OVERSEER.
 USAGE:  python pcap_bridge.py
 """
 
+import os
 import time
 import threading
 import requests
 from datetime import datetime
 from scapy.all import sniff, IP, TCP, UDP, ICMP
 
-# ── HARDCODED CORRECT INTERFACE ───────────────────────────────────────────────
-IFACE    = r"\Device\NPF_{6603132C-7304-4D16-841D-96B52B91138B}"
-
-# ── CONFIG ────────────────────────────────────────────────────────────────────
-TARGET   = "192.168.56.101"    # Metasploitable
-ATTACKER = "192.168.56.102"    # Parrot OS
+# ── CONFIG (defaults match the original lab; override with env vars) ──────────
+# Run find_iface.py to get the WinPcap name of your VirtualBox host-only adapter.
+IFACE    = os.environ.get("OVERSEER_IFACE", r"\Device\NPF_{6603132C-7304-4D16-841D-96B52B91138B}")
+TARGET   = os.environ.get("OVERSEER_TARGET", "192.168.56.101")    # Metasploitable
+ATTACKER = os.environ.get("OVERSEER_ATTACKER", "192.168.56.102")  # Parrot OS
 SUBNET   = "192.168.56."
 API      = "http://localhost:5000/predict"
+HEADERS  = ({"X-Overseer-Token": os.environ["OVERSEER_API_TOKEN"]}
+            if os.environ.get("OVERSEER_API_TOKEN") else {})
 
 FLOW_TIMEOUT   = 4.0
 MIN_PACKETS    = 2
@@ -176,7 +178,7 @@ def extract(key, fl):
 def call_api(key, fl, features):
     src, dst, dport, proto = key
     try:
-        r = requests.post(API, json={"features": features}, timeout=2)
+        r = requests.post(API, json={"features": features}, headers=HEADERS, timeout=2)
         if r.status_code != 200: return
 
         res    = r.json()

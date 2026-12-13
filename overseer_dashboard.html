@@ -755,7 +755,7 @@ function renderResult(r) {
   const maxImp = xai[0]?.importance || 1;
   document.getElementById('xai-panel').innerHTML = xai.map(f => `
     <div class="xai-row">
-      <span class="xai-name" title="${f.feature}">${f.feature}</span>
+      <span class="xai-name" title="${esc(f.feature)}">${esc(f.feature)}</span>
       <div class="xai-bar-wrap">
         <div class="xai-bar" style="width:${(f.importance/maxImp*100).toFixed(1)}%;
           background:${f.importance > 0.15 ? 'var(--danger)' : f.importance > 0.08 ? 'var(--warn)' : 'var(--accent)'}">
@@ -785,6 +785,11 @@ function renderResult(r) {
   addSoarLog(r);
 }
 
+// Alert text can come from network sensors, so escape it before using innerHTML
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function addAlert(r) {
   const feed = document.getElementById('alert-feed');
   const el = document.createElement('div');
@@ -792,17 +797,17 @@ function addAlert(r) {
   el.setAttribute('data-fam', r.attack_family);
   const sc = r.threat_score;
   const cls = sc > 0.8 ? 'high' : sc < 0.4 ? 'low' : '';
-  const scenario = r.scenario ? ` · ${r.scenario.replace(/_/g,' ')}` : '';
+  const scenario = r.scenario ? ` · ${esc(r.scenario.replace(/_/g,' '))}` : '';
   el.innerHTML = `
     <div class="alert-top">
       <span class="alert-family" style="color:${r.attack_family.includes('DoS') ? 'var(--danger)' :
         r.attack_family.includes('Scan') ? 'var(--warn)' :
-        r.attack_family.includes('Zero') ? '#c000ff' : 'var(--danger)'}">${r.attack_family}</span>
-      <span class="alert-score ${cls}">score: ${sc.toFixed(3)}</span>
+        r.attack_family.includes('Zero') ? '#c000ff' : 'var(--danger)'}">${esc(r.attack_family)}</span>
+      <span class="alert-score ${cls}">score: ${Number(sc).toFixed(3)}</span>
     </div>
     <div class="alert-time">${new Date().toLocaleTimeString()}${scenario}</div>
     <div class="alert-soar">
-      ${(r.soar_actions||[]).map(a=>`<span class="soar-tag">${a}</span>`).join('')}
+      ${(r.soar_actions||[]).map(a=>`<span class="soar-tag">${esc(a)}</span>`).join('')}
     </div>`;
   feed.insertBefore(el, feed.firstChild);
   if (feed.children.length > 50) feed.removeChild(feed.lastChild);

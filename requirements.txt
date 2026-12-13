@@ -1,0 +1,10 @@
+# Detection engine
+flask>=3.0
+flask-cors>=4.0
+scikit-learn==1.10.0   # overseer_models.pkl was trained with this version
+numpy>=2.0
+pandas>=2.2
+joblib>=1.4
+# Live sensors (parrot_bridge.py, pcap_bridge.py)
+scapy>=2.5
+requests>=2.32

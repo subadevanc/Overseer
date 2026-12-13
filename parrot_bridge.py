@@ -17,6 +17,7 @@ USAGE:  sudo python3 parrot_bridge.py
 
 import time
 import threading
+import os
 import subprocess
 import requests
 import math
@@ -25,11 +26,15 @@ from datetime import datetime
 from scapy.all import sniff, IP, TCP, UDP, ICMP, DNS, DNSQR
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-IFACE       = "enp0s3"
-TARGET      = "192.168.56.101"    # Metasploitable
-ATTACKER    = "192.168.56.102"    # Parrot (self)
-WINDOWS_IP  = "192.168.56.1"      # Windows host running OVERSEER
+# Defaults match the VirtualBox host-only lab; override with env vars.
+IFACE       = os.environ.get("OVERSEER_IFACE", "enp0s3")
+TARGET      = os.environ.get("OVERSEER_TARGET", "192.168.56.101")    # Metasploitable
+ATTACKER    = os.environ.get("OVERSEER_ATTACKER", "192.168.56.102")  # Parrot (self)
+WINDOWS_IP  = os.environ.get("OVERSEER_ENGINE", "192.168.56.1")      # host running OVERSEER
 API         = f"http://{WINDOWS_IP}:5000/predict"
+HEADERS     = ({"X-Overseer-Token": os.environ["OVERSEER_API_TOKEN"]}
+               if os.environ.get("OVERSEER_API_TOKEN") else {})
+rate_rules  = []   # extra iptables rules added by RATE_LIMIT / RESET_SESSION
 SUBNET      = "192.168.56."
 
 FLOW_TIMEOUT    = 4.0
@@ -104,6 +109,9 @@ def unblock_all():
             subprocess.run(["iptables","-D","OUTPUT","-d",ip,"-j","DROP"], capture_output=True)
             subprocess.run(["iptables","-D","INPUT","-s",ip,"-j","DROP"],  capture_output=True)
         blocked_ips.clear()
+    for rule in rate_rules:
+        subprocess.run(["iptables","-D",*rule], capture_output=True)
+    rate_rules.clear()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -255,7 +263,7 @@ def report_threat(family, src, dst, score, soar, detail):
     try:
         r = requests.post(
             f"http://{WINDOWS_IP}:5000/report_threat",
-            json=payload, timeout=2
+            json=payload, headers=HEADERS, timeout=2
         )
         if r.status_code == 200:
             return
@@ -268,7 +276,7 @@ def report_threat(family, src, dst, score, soar, detail):
     try:
         requests.post(
             f"http://{WINDOWS_IP}:5000/inject_alert",
-            json=payload, timeout=2
+            json=payload, headers=HEADERS, timeout=2
         )
     except Exception:
         pass
@@ -431,7 +439,7 @@ def extract(key, fl):
 def call_api(key, fl, features):
     src, dst, dport, proto = key
     try:
-        r = requests.post(API, json={"features":features}, timeout=2)
+        r = requests.post(API, json={"features":features}, headers=HEADERS, timeout=2)
         if r.status_code != 200: return
         res    = r.json()
         score  = res.get("threat_score", 0)
@@ -464,22 +472,20 @@ def call_api(key, fl, features):
 
             if "RATE_LIMIT" in soar:
                 try:
-                    subprocess.run([
-                        "iptables","-I","INPUT","1",
-                        "-s",TARGET,"-m","limit",
-                        "--limit","10/sec","-j","ACCEPT"
-                    ], capture_output=True)
+                    rule = ["INPUT","-s",TARGET,"-m","limit","--limit","10/sec","-j","ACCEPT"]
+                    if rule not in rate_rules:
+                        subprocess.run(["iptables","-I",rule[0],"1",*rule[1:]], capture_output=True)
+                        rate_rules.append(rule)
                     print(f"  RATE_LIMIT applied to {TARGET}")
                 except Exception:
                     pass
 
             if "RESET_SESSION" in soar:
                 try:
-                    subprocess.run([
-                        "iptables","-I","INPUT","1",
-                        "-s",TARGET,"-p","tcp",
-                        "-j","REJECT","--reject-with","tcp-reset"
-                    ], capture_output=True)
+                    rule = ["INPUT","-s",TARGET,"-p","tcp","-j","REJECT","--reject-with","tcp-reset"]
+                    if rule not in rate_rules:
+                        subprocess.run(["iptables","-I",rule[0],"1",*rule[1:]], capture_output=True)
+                        rate_rules.append(rule)
                     print(f"  RESET_SESSION applied to {TARGET}")
                 except Exception:
                     pass

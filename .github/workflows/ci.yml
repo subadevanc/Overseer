@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install flask flask-cors "scikit-learn==1.10.0" numpy pandas joblib requests -r requirements-dev.txt
+      - run: python -m py_compile overseer_engine.py parrot_bridge.py pcap_bridge.py find_iface.py
+      - run: python -m pytest -v
+      - name: Committed model loads and scores the demo scenario
+        run: python overseer_engine.py --test

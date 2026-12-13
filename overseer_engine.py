@@ -12,7 +12,7 @@ QUICK START:
   python overseer_engine.py --serve
 """
 
-import argparse, json, os, time, urllib.request, warnings
+import argparse, html as _html, ipaddress, json, os, time, urllib.parse, urllib.request, warnings
 warnings.filterwarnings("ignore")
 
 import numpy as np
@@ -27,6 +27,7 @@ from sklearn.neural_network import MLPRegressor
 
 
 # ── OTX AlienVault Threat Intelligence ───────────────────────────────────────
+import secrets
 import threading as _threading
 import math as _math
 import collections as _collections
@@ -38,10 +39,18 @@ _otx_cache   = {}
 _otx_lock    = _threading.Lock()
 
 def otx_enrich(ip):
-    if ip.startswith("192.168.") or ip.startswith("10.") or ip.startswith("127."):
+    try:
+        addr = ipaddress.IPv4Address(str(ip).strip())
+    except ValueError:
+        return {"ip":str(ip)[:45],"error":"not a valid IPv4 address"}
+    ip = str(addr)
+    if not addr.is_global:
         return {"ip":ip,"private":True,"pulse_count":0,"reputation":0,
                 "malware_families":[],"country":"Private","asn":"Local",
                 "threat_score":0,"cached":False}
+    if not OTX_API_KEY:
+        return {"ip":ip,"pulse_count":0,"reputation":0,"malware_families":[],
+                "threat_score":0,"cached":False,"error":"OTX_API_KEY not set"}
     with _otx_lock:
         cached = _otx_cache.get(ip)
         if cached and time.time() - cached.get("fetched_at",0) < 300:
@@ -51,7 +60,7 @@ def otx_enrich(ip):
               "country":"Unknown","asn":"Unknown","threat_score":0,
               "fetched_at":time.time(),"cached":False,"error":None}
     try:
-        url = f"{OTX_BASE_URL}/{ip}/general"
+        url = f"{OTX_BASE_URL}/{urllib.parse.quote(ip)}/general"
         req = urllib.request.Request(url, headers={"X-OTX-API-KEY": OTX_API_KEY})
         with urllib.request.urlopen(req, timeout=8) as r:
             data = json.loads(r.read())
@@ -91,7 +100,9 @@ _email_last_sent  = {}   # family -> last sent time
 _email_cooldown   = 30.0 # min seconds between emails for same family
 
 def send_threat_email(family, src, score, soar, detail="", xai_top=""):
-    """Send threat alert email via Gmail SMTP."""
+    """Send threat alert email via Gmail SMTP (only when SMTP_* env vars are set)."""
+    if not (SMTP_SENDER and SMTP_RECEIVER and SMTP_PASSWORD):
+        return
     now = time.time()
     key = family
     if now - _email_last_sent.get(key, 0) < _email_cooldown:
@@ -99,8 +110,13 @@ def send_threat_email(family, src, score, soar, detail="", xai_top=""):
     _email_last_sent[key] = now
 
     ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    # Alert fields can come from network traffic or the API, so escape them
+    family_raw = " ".join(str(family).split())[:80]
+    family, src = _html.escape(family_raw), _html.escape(str(src))
+    detail, xai_top = _html.escape(str(detail)), _html.escape(str(xai_top))
+    soar = [_html.escape(str(a)) for a in (soar or [])]
 
-    subject = f"[OVERSEER ALERT] {family} Detected — Score {score:.3f}"
+    subject = f"[OVERSEER ALERT] {family_raw} Detected — Score {score:.3f}"
 
     html = f"""
     <html><body style="font-family:monospace;background:#060a0f;color:#c8dff0;padding:20px;">
@@ -380,12 +396,38 @@ DEMO_SCENARIOS = {
 }
 
 # ── Server ────────────────────────────────────────────────────────────────────
-def serve():
-    from flask import Flask, request, jsonify
+def _clean_str(value, limit=120):
+    return str(value if value is not None else "")[:limit]
+
+def _clean_features(raw):
+    """Return 41 finite floats, or None if the input is not usable."""
+    if not isinstance(raw, list) or len(raw) != 41:
+        return None
+    try:
+        feats = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    if not all(_math.isfinite(v) for v in feats):
+        return None
+    return feats
+
+def create_app(bundle, api_token=None):
+    """Build the Flask app. Kept separate from serve() so tests can use it."""
+    from flask import Flask, request, jsonify, abort
     from flask_cors import CORS
-    bundle = joblib.load(MODEL_PATH)
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
     CORS(app)
+
+    def _json_body():
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+
+    def _require_token():
+        # Sensors push alerts here; with OVERSEER_API_TOKEN set they must send it
+        if api_token and not secrets.compare_digest(
+                request.headers.get("X-Overseer-Token", ""), api_token):
+            abort(401)
 
     @app.route("/health")
     def health():
@@ -399,9 +441,10 @@ def serve():
 
     @app.route("/predict", methods=["POST"])
     def predict_ep():
-        feats = request.json.get("features",[])
-        if len(feats) != 41:
-            return jsonify({"error":"Need 41 features"}),400
+        _require_token()
+        feats = _clean_features(_json_body().get("features"))
+        if feats is None:
+            return jsonify({"error":"Need 41 numeric features"}),400
         xs = bundle["scaler"].transform([feats])[0].tolist()
         r  = predict_one(xs, bundle)
         _update_stats(r)
@@ -429,7 +472,10 @@ def serve():
 
     @app.route("/predict_demo", methods=["POST"])
     def predict_demo():
-        sc = request.json.get("scenario","normal")
+        sc = _json_body().get("scenario","normal")
+        if sc not in DEMO_SCENARIOS:
+            return jsonify({"error":"Unknown scenario",
+                            "scenarios":sorted(DEMO_SCENARIOS)}),400
         f  = DEMO_SCENARIOS.get(sc, DEMO_SCENARIOS["normal"])
         xs = bundle["scaler"].transform([f])[0].tolist()
         r  = predict_one(xs, bundle)
@@ -459,8 +505,7 @@ def serve():
             stats["recent_alerts"] = stats["recent_alerts"][-50:]
             # Send email alert in background
             xai_top = r.get("xai_top_features",[{}])[0].get("feature","?") if r.get("xai_top_features") else "?"
-            import threading as _te
-            _te.Thread(target=send_threat_email, args=(
+            _threading.Thread(target=send_threat_email, args=(
                 r["attack_family"], r.get("src","unknown"),
                 r["threat_score"], r["soar_actions"], "", xai_top
             ), daemon=True).start()
@@ -470,17 +515,32 @@ def serve():
 
     @app.route("/inject_alert", methods=["POST"])
     def inject_alert():
-        data   = request.json or {}
-        family = data.get("attack_family") or data.get("family") or "Unknown"
-        score  = float(data.get("threat_score") or data.get("score") or 0.95)
-        src    = data.get("src") or ""
+        _require_token()
+        data   = _json_body()
+        family = _clean_str(data.get("attack_family") or data.get("family") or "Unknown", 60)
+        try:
+            score = float(data.get("threat_score") or data.get("score") or 0.95)
+        except (TypeError, ValueError):
+            return jsonify({"error":"threat_score must be a number"}),400
+        if not _math.isfinite(score):
+            return jsonify({"error":"threat_score must be a number"}),400
+        score = min(max(score, 0.0), 1.0)
+        src = _clean_str(data.get("src"), 45)
+        if src:
+            try:
+                src = str(ipaddress.ip_address(src))
+            except ValueError:
+                return jsonify({"error":"src must be an IP address"}),400
+        soar = data.get("soar_actions") or data.get("soar") or []
+        if not isinstance(soar, list):
+            soar = []
         alert  = {
-            "timestamp": data.get("timestamp") or time.time(),
+            "timestamp": time.time(),
             "family":    family,
             "score":     score,
-            "soar":      data.get("soar_actions") or data.get("soar") or [],
+            "soar":      [_clean_str(a, 40) for a in soar[:10]],
             "src":       src,
-            "detail":    data.get("detail") or "",
+            "detail":    _clean_str(data.get("detail"), 300),
             "otx":       None
         }
         # Enrich with OTX in background so we don't block the response
@@ -491,7 +551,7 @@ def serve():
                 if otx.get("pulse_count", 0) > 0:
                     print(f"[OTX] {src} — {otx['pulse_count']} pulses | "
                           f"country={otx['country']} | families={otx['malware_families']}")
-        threading.Thread(target=_enrich, daemon=True).start()
+        _threading.Thread(target=_enrich, daemon=True).start()
 
         stats["total_predictions"] += 1
         stats["threats_detected"]  += 1
@@ -510,13 +570,27 @@ def serve():
         result = otx_enrich(ip)
         return jsonify(result)
 
+    return app
+
+def serve():
+    if not os.path.exists(MODEL_PATH):
+        raise SystemExit(f"[!] {MODEL_PATH} not found. Run: python overseer_engine.py --train")
+    bundle = joblib.load(MODEL_PATH)   # only load model files you trained yourself
+    host  = os.environ.get("OVERSEER_HOST", "127.0.0.1")
+    port  = int(os.environ.get("OVERSEER_PORT", "5000"))
+    token = os.environ.get("OVERSEER_API_TOKEN") or None
+    if host not in ("127.0.0.1", "localhost") and not token:
+        print("[!] Listening beyond localhost without OVERSEER_API_TOKEN: "
+              "anyone on the network can push alerts.")
+    app = create_app(bundle, token)
+
     print("\n" + "="*48)
     print("  OVERSEER Detection Engine  —  ONLINE")
-    print("  http://localhost:5000")
+    print(f"  http://{host}:{port}")
     print("  POST /predict_demo  {\"scenario\":\"dos_syn\"}")
     print("  GET  /stats | GET /health")
     print("="*48 + "\n")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host=host, port=port, debug=False)
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
